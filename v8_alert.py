@@ -32,7 +32,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -256,6 +256,7 @@ def split_equity(e: float) -> dict:
 def target_weights(state: str, sub: str, tier: str) -> tuple:
     """返回 (pos, expo, weights dict)"""
     cfg = TIERS[tier]
+    cash_part = 0.0
     if state == "T":
         pos, expo = 1.0, cfg["lev_T"]
     elif state == "D" and sub == "bull":
@@ -286,6 +287,10 @@ def state_label(state: str, sub: str) -> str:
 # ----------------------------------------------------------------------------
 # 文案
 # ----------------------------------------------------------------------------
+def pct(x):
+    return f"{x * 100:.1f}%"
+
+
 def weights_str(w: dict) -> str:
     names = [("QQQ", "QQQ"), ("QLD", "QLD"), ("TQQQ", "TQQQ"), ("IEF", "IEF"), ("GLD", "GLD")]
     parts = [f"{lab} {w[k] * 100:.0f}%" for k, lab in names if w.get(k, 0) > 1e-9]
@@ -293,7 +298,7 @@ def weights_str(w: dict) -> str:
 
 
 def diff_weights(prev: dict, cur: dict) -> list:
-    """返回需要做的交易: [(资产, 从%, 到%, 动作, 变动量)]"""
+    """返回需要做的交易: [(资产, 从% → 到%, 动作)]"""
     rows = []
     for k in ["QQQ", "QLD", "TQQQ", "IEF", "GLD"]:
         a, b = prev.get(k, 0.0), cur.get(k, 0.0)
@@ -315,15 +320,61 @@ def dip_entry_info(df):
     return float(df["close"].values[e]), int(n - 1 - e + 1)
 
 
+def trade_plan(row, state, sub, tier, df):
+    """买入信号/持仓期间最关键的三件事: 买多少仓位、止损在哪、止盈在哪。
+    返回 dict(buy, stop, take, short); 空仓返回 None"""
+    if state == "0":
+        return None
+    c = float(row["close"])
+    ma20 = float(row["ma20"]); ma5 = float(row["ma5"]); ma50 = float(row["ma50"])
+    hb = float(row["hi_b"])
+    pos, expo, w = target_weights(state, sub, tier)
+    ws = weights_str(w)
+    if state == "T":
+        lev = (expo - 1) * 100
+        buy = (f"用总资金 <b>{expo * 100:.0f}%</b> 买权益（{pos * 100:.0f}% 自有资金 + 融资 {lev:.0f}% 杠杆）：<b>{ws}</b>")
+        s1 = ma20 * 0.98
+        s2 = hb * 0.94
+        stop = (f"收盘 &lt; MA20×0.98 = <b>{s1:.0f}</b>（较今收 {c:.0f} 为 {s1 / c - 1:+.1%}）；"
+                f"或收盘 &lt; 30日高×0.94 = <b>{s2:.0f}</b>（{s2 / c - 1:+.1%}）；"
+                f"或 vol20 ≥ 30%（今天 {row['vol20'] * 100:.1f}%）→ 次日开盘全部卖出")
+        take = (f"无固定目标价，<b>移动止盈</b>：从最高收盘回撤约 6% 就走 —— 收盘 &lt; 30日高×0.94 = "
+                f"<b>{s2:.0f}</b>（这条线随新高每天上移，不设上限）")
+        short = f"买{expo * 100:.0f}%仓·止损{s1:.0f}·移动止盈{s2:.0f}"
+    elif state == "D":
+        bull = (sub == "bull")
+        stop_pct = STOP_BULL if bull else STOP_BEAR
+        ec, held = dip_entry_info(df)
+        e = ec if ec is not None else c
+        if bull:
+            buy = f"用总资金 <b>{expo * 100:.0f}%</b> 买权益（2 倍杠杆，满仓）：<b>{ws}</b>"
+        else:
+            buy = f"用总资金 <b>{expo * 100:.0f}%</b> 买权益（0.7 仓，不加杠杆）：<b>{ws}</b>"
+        stop = (f"收盘较入场价 {e:.0f} 跌超 {stop_pct * 100:.0f}% = <b>{e * (1 - stop_pct):.0f}</b>"
+                f"（较今收 {e * (1 - stop_pct) / c - 1:+.1%}）→ 次日开盘全部卖出")
+        take = (f"收盘 &gt; MA5 = <b>{ma5:.0f}</b>（较今收 {ma5 / c - 1:+.1%}）即止盈离场；"
+                f"或持有满 15 个交易日（已持有 {held} 天）也走")
+        short = f"买{expo * 100:.0f}%仓·止损{e * (1 - stop_pct):.0f}·止盈MA5 {ma5:.0f}"
+    elif state == "B":
+        buy = f"用总资金 <b>{expo * 100:.0f}%</b> 买权益（半仓，不加杠杆）：<b>{ws}</b>"
+        stop = f"收盘 &lt; MA50 = <b>{ma50:.0f}</b>（较今收 {ma50 / c - 1:+.1%}）→ 次日开盘卖出这半仓"
+        take = f"无固定目标价：收盘跌破 MA50（<b>{ma50:.0f}</b>）才走，让利润奔跑（MA50 每天更新）"
+        short = f"买{expo * 100:.0f}%仓·止损MA50 {ma50:.0f}"
+    else:
+        return None
+    return {"buy": buy, "stop": stop, "take": take, "short": short}
+
+
 def next_day_levels(row, state, sub, df):
-    """给出「下一个交易日盯什么价位」"""
+    """给出「下一个交易日盯什么价位」（止损 / 止盈 / 触发条件）"""
+    c = float(row["close"])
     ma20 = float(row["ma20"]); ma5 = float(row["ma5"]); ma50 = float(row["ma50"])
     hh50 = float(row["hh50"]); lower = float(row["lower"]); hb = float(row["hi_b"]); m200 = float(row["ma200"])
     out = []
     if state == "T":
-        out.append(f"卖出触发①：收盘 &lt; MA20×0.98 = <b>{ma20 * 0.98:.0f}</b>（−2% 缓冲）")
-        out.append(f"卖出触发②：收盘 &lt; 30日高×0.94 = <b>{hb * 0.94:.0f}</b>（崩盘刹车）")
-        out.append(f"卖出触发③：vol20 ≥ 30%（今天 {row['vol20'] * 100:.1f}%）")
+        out.append(f"🛑 止损：收盘 &lt; MA20×0.98 = <b>{ma20 * 0.98:.0f}</b>（较今收 {ma20 * 0.98 / c - 1:+.1%}，−2% 缓冲）")
+        out.append(f"🎯 移动止盈：收盘 &lt; 30日高×0.94 = <b>{hb * 0.94:.0f}</b>（较今收 {hb * 0.94 / c - 1:+.1%}，崩盘刹车）")
+        out.append(f"⚡ 熔断：vol20 ≥ 30%（今天 {row['vol20'] * 100:.1f}%）")
     elif state == "0":
         out.append(f"买入①趋势腿：收盘 &gt; MA20 = <b>{ma20:.0f}</b> 且 vol20&lt;30%（vol20&lt;20% 只需 1 日，否则连 2 日）")
         out.append(f"买入②超跌腿：收盘 &lt; 布林下轨 = <b>{lower:.0f}</b> 且 vol20&lt;40% 且 RSI14&lt;40")
@@ -331,17 +382,18 @@ def next_day_levels(row, state, sub, df):
     elif state == "D":
         stop = STOP_BULL if sub == "bull" else STOP_BEAR
         ec, held = dip_entry_info(df)
-        out.append(f"卖出触发①：收盘 &gt; MA5 = <b>{ma5:.0f}</b>（反弹到 5 日线就走）")
+        out.append(f"🎯 止盈：收盘 &gt; MA5 = <b>{ma5:.0f}</b>（较今收 {ma5 / c - 1:+.1%}，反弹到 5 日线就走）")
         if ec is not None:
-            out.append(f"卖出触发②：较入场价 {ec:.0f} 跌超 {stop * 100:.0f}% = <b>{ec * (1 - stop):.0f}</b>")
-            out.append(f"卖出触发③：持有满 15 个交易日（已持有 {held} 天）")
+            out.append(f"🛑 止损：较入场价 {ec:.0f} 跌超 {stop * 100:.0f}% = <b>{ec * (1 - stop):.0f}</b>（较今收 {ec * (1 - stop) / c - 1:+.1%}）")
+            out.append(f"⏳ 时间止盈：持有满 15 个交易日（已持有 {held} 天）")
         out.append(f"（牛/熊按 信号日收盘 vs MA200={m200:.0f} 划分；熊市只 0.7 仓不加杠杆）")
     elif state == "B":
-        out.append(f"卖出触发：收盘 &lt; MA50 = <b>{ma50:.0f}</b>（平掉这半仓）")
+        out.append(f"🛑 止损：收盘 &lt; MA50 = <b>{ma50:.0f}</b>（较今收 {ma50 / c - 1:+.1%}，平掉这半仓）")
+        out.append(f"🎯 止盈：无固定目标价，跌破 MA50 才走")
     return out
 
 
-def build_message(last, prev, tier, df):
+def build_message(last, prev, tier, df, hist_ret=None):
     cfg = TIERS[tier]
     st, sub = last["state"], last["sub"]
     pst, psub = prev["state"], prev["sub"]
@@ -360,7 +412,12 @@ def build_message(last, prev, tier, df):
     else:
         icon, head = "⚪", f"持仓不变：{state_label(st, sub)}"
 
+    plan = trade_plan(last, st, sub, tier, df)
     title = f"{icon} 纳指V8[{cfg['label']}] {head}｜{d}"
+    if changed and plan is not None:
+        t2 = f"{icon} 纳指V8[{cfg['label']}] {head}｜{d}｜{plan['short']}"
+        if len(t2) <= 95:
+            title = t2
     if len(title) > 95:
         title = title[:92] + "..."
 
@@ -369,6 +426,22 @@ def build_message(last, prev, tier, df):
     rows.append(f"<p style='font-size:16px'><b>{head}</b><br>信号日：<b>{d}</b>（美东收盘）｜纳指综指收盘 <b>{last['close']:.2f}</b></p>")
     if changed:
         rows.append(f"<p>昨日状态：{state_label(pst, psub)} → 今日：<b>{state_label(st, sub)}</b></p>")
+
+    # 核心结论块：买多少 / 止损 / 止盈
+    if plan is not None:
+        box_title = "📌 本次操作（下一个交易日美股开盘 MOO 执行）" if changed else "📌 当前持仓纪律（每天更新）"
+        rows.append(
+            "<div style='background:#fff8e1;border-left:4px solid #ff9800;padding:8px 10px;margin:8px 0;font-size:15px'>"
+            f"<div style='font-weight:700;margin-bottom:4px'>{box_title}</div>"
+            f"<div><b>💰 买入多少：</b>{plan['buy']}</div>"
+            f"<div><b>🛑 止损：</b>{plan['stop']}</div>"
+            f"<div><b>🎯 止盈：</b>{plan['take']}</div>"
+            "</div>")
+        if st == "D":
+            rows.append("<p style='font-size:12px;color:#888'>注：止损价按信号日收盘价计算；若次日开盘成交价不同，按「成交价 ×（1 − 止损%）」同比例折算。</p>")
+    elif changed and st == "0":
+        rows.append("<div style='background:#ffebee;border-left:4px solid #f44336;padding:8px 10px;margin:8px 0;font-size:15px'>"
+                    "<b>🔴 全部卖出：</b>清掉 QQQ / QLD / TQQQ，换成 IEF 90% + GLD 10%（下一个交易日开盘 MOO 执行）</div>")
 
     # 仓位表
     rows.append("<table border='1' cellspacing='0' cellpadding='6' style='border-collapse:collapse;font-size:14px'>")
@@ -381,7 +454,7 @@ def build_message(last, prev, tier, df):
             _, a, b, act, amt = diffs[k]
             op = f"<b>{act} {amt * 100:.0f}%（{a * 100:.0f}% → {b * 100:.0f}%）</b>"
         else:
-            op = "不动"
+            op = "不动" if v > 1e-9 or pw.get(k, 0) < 1e-9 else f"清仓（原 {pw.get(k, 0) * 100:.0f}%）"
         rows.append(f"<tr><td>{lab}</td><td>{v * 100:.0f}%</td><td>{op}</td></tr>")
     rows.append("</table>")
     rows.append(f"<p style='font-size:13px;color:#666'>仓位 {pos * 100:.0f}%｜权益敞口 {expo:.2f}x｜{state_label(st, sub)}</p>")
@@ -432,6 +505,20 @@ def load_config():
     return cfg
 
 
+def _drop_incomplete_today(df):
+    """如果最后一根 K 线是今天(美东)且美东还没到 16:00 收盘, 丢掉它(盘中手动触发时防止用到半截K线)"""
+    try:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        now_et = datetime.now(timezone.utc) - timedelta(hours=5)
+    last_dt = df.index[-1]
+    if last_dt.date() == now_et.date() and (now_et.hour < 16 or (now_et.hour == 16 and now_et.minute < 5)):
+        print(f"[warn] {last_dt.date()} 美股尚未收盘(美东 {now_et:%H:%M}), 丢弃当日未完成K线, 改用上一交易日")
+        return df.iloc[:-1]
+    return df
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="daily", choices=["daily", "test"])
@@ -464,6 +551,9 @@ def main():
         s, src = fetch_ixic_history()
     df = indicators(s)
     df = signals_v6(df)
+    # 只保留已收盘的完整交易日; 若最后一根是当天美东日期且现在还没收盘, 丢弃(用倒数第二根)
+    if not args.csv:
+        df = _drop_incomplete_today(df)
     last = df.iloc[-1]; prev = df.iloc[-2]
     print(f"[data] 来源 {src}, {len(df)} 根, 最新 {df.index[-1].date()} close={last['close']:.2f}")
 
@@ -491,12 +581,14 @@ def main():
     print("=" * 70)
 
     # 4) 推送
+    ok = False
     if args.dry_run:
         print("[dry-run] 不推送")
     else:
         if not token:
             raise SystemExit("缺少 PUSHPLUS_TOKEN（环境变量或 config.json）")
         js = pushplus_send(token, title, content, topic)
+        ok = True
         print("PushPlus 返回:", js)
 
     # 5) 写回 state(供 GitHub Actions 提交回仓库, 也做去重)
