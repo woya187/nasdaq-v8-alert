@@ -1,0 +1,96 @@
+name: 纳指V8 每日信号推送
+
+on:
+  schedule:
+    # GitHub cron 用 UTC。美股收盘 16:00 美东 = 20:00 UTC(夏令) / 21:00 UTC(冬令)
+    # 统一在 21:35 UTC 跑 = 美东 17:35(夏令) / 16:35(冬令)，两种时令都已收盘
+    - cron: "35 21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式（test=发一条链路测试推送；daily=正常算信号并推送）"
+        type: choice
+        default: test
+        options: [test, daily]
+      tier:
+        description: "档位（同一套信号，只是杠杆倍数不同）"
+        type: choice
+        default: standard
+        options: [conservative, standard, plus, aggressive, max]
+      dry_run:
+        description: "只预览不推送、不写 state（true / false）"
+        type: choice
+        default: "false"
+        options: ["false", "true"]
+      force:
+        description: "忽略「同一信号日已推送」去重，强制重推（true / false）"
+        type: choice
+        default: "false"
+        options: ["false", "true"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nasdaq-v8-alert
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Decide mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            M="${IN_MODE:-test}"
+          else
+            M=daily
+          fi
+          echo "mode=$M" >> "$GITHUB_OUTPUT"
+          echo "mode=$M"
+
+      - name: Run V8 signal alert
+        env:
+          TZ: Asia/Shanghai
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
+        run: |
+          TIER="${{ inputs.tier }}"; TIER="${TIER:-standard}"
+          ARGS="--mode ${{ steps.mode.outputs.mode }} --tier $TIER"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
+          echo "python v8_alert.py $ARGS"
+          python v8_alert.py $ARGS
+
+      - name: Commit state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "auto: $(date -u +%Y-%m-%dT%H:%MZ) update state"
+            git pull --rebase --autostash origin main || true
+            git push
+          fi

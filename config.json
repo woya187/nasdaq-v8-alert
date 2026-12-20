@@ -1,0 +1,6 @@
+{
+  "tier": "standard",
+  "pushplus_token": "",
+  "pushplus_topic": "",
+  "_说明": "tier 可选 conservative(稳健档) / standard(标准版) / plus(进取档) / aggressive(激进档) / max(极限档)。pushplus_token 建议留空，改用 GitHub 仓库 Settings → Secrets and variables → Actions 里的 PUSHPLUS_TOKEN（推送 token 放 Secret 更安全）；pushplus_topic 为可选的群组编码。"
+}
